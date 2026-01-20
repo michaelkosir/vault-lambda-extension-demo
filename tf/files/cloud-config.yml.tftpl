@@ -1,0 +1,74 @@
+#cloud-config
+
+yum_repos:
+  hashicorp:
+    name: HashiCorp Stable - $basearch
+    baseurl: https://rpm.releases.hashicorp.com/AmazonLinux/latest/$basearch/stable
+    enabled: true
+    gpgcheck: true
+    gpgkey: https://rpm.releases.hashicorp.com/gpg
+
+packages:
+  - vault
+  - jq
+
+write_files:
+  - path: /etc/vault.d/vault.hcl
+    content: |
+      ui            = true
+      disable_mlock = true
+
+      api_addr     = "http://{{ GetPrivateIP }}:8200"
+      cluster_addr = "http://{{ GetPrivateIP }}:8201"
+
+      storage "raft" {
+        path = "/opt/vault/data"
+      }
+
+      listener "tcp" {
+        address = "0.0.0.0:8200"
+        tls_disable = "true"
+      }
+
+runcmd:
+  - chown root:vault /etc/vault.d/*
+  - chmod 0640 /etc/vault.d/*
+  - systemctl enable vault --now
+
+  - export VAULT_ADDR='http://localhost:8200'
+
+  - sleep 2
+
+  - vault operator init -key-shares=1 -key-threshold=1 -format=json > /etc/vault.d/vault.json
+  
+  - chown root:vault /etc/vault.d/vault.json
+  - chmod 0640 /etc/vault.d/vault.json
+
+  - vault operator unseal $(jq -r '.unseal_keys_b64[0]' /etc/vault.d/vault.json)
+
+  - echo "export VAULT_ADDR='http://localhost:8200'" >> /etc/profile.d/vault.sh
+  - echo "export VAULT_TOKEN='$(jq -r '.root_token' /etc/vault.d/vault.json)'" >> /etc/profile.d/vault.sh
+  - chmod +x /etc/profile.d/vault.sh
+
+  - export VAULT_TOKEN=$(jq -r '.root_token' /etc/vault.d/vault.json)
+
+  - vault secrets enable -version=2 kv
+  - vault kv put kv/path/to/secret hello=world foo=bar fizz=buzz ping=pong
+
+  - vault auth enable aws
+  - vault write -force auth/aws/config/client
+
+  - |
+    vault policy write lambda-policy - <<EOF
+    path "kv/data/path/to/secret" {
+      capabilities = ["read"]
+    }
+    EOF
+
+  - | 
+    vault write auth/aws/role/vault-lambda \
+      auth_type=iam \
+      bound_iam_principal_arn="${lambda_role_arn}" \
+      token_bound_cidrs="${vpc_cidr}" \
+      token_policies="lambda-policy" \
+      token_ttl=30m
